@@ -9,6 +9,7 @@ import asyncio
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import re
 import time
@@ -16,6 +17,7 @@ from typing import TypedDict
 
 QUARTER_MS = 900_000
 HOUR_MS = 3_600_000
+MINUTE_MS = 60_000
 ROW_LIMIT = 500
 MAX_METRICS = 12
 MAX_POINTS = 3000
@@ -29,10 +31,11 @@ GAUGE_PROFILES = frozenset({"gauge", "gauge_fallback", "gauge_field"})
 COUNTER_PROFILES = frozenset({"counter_total", "counter_total_increasing"})
 GAUGE_STATS = frozenset({"mean", "min", "max", "last"})
 COUNTER_STATS = frozenset({"change", "start_value", "end_value"})
-STEPS = {"15m": QUARTER_MS, "1h": HOUR_MS}
+STEPS = {"1m": MINUTE_MS, "15m": QUARTER_MS, "1h": HOUR_MS}
+RAW_TABLE = re.compile(r"sensor(?:__[a-z0-9_]+)?\Z")
 
 Row = Mapping[str, object]
-Parameters = dict[str, str | int]
+Parameters = dict[str, str | int | float]
 Query = Callable[[str, Parameters], Awaitable[Sequence[Row]]]
 ReadPermission = Callable[[str], bool]
 
@@ -57,6 +60,14 @@ class SeriesResult(TypedDict):
 
 def _ceil(value: int, step: int) -> int:
     return -(-value // step) * step
+
+
+def _bounds(start_ms: int, end_ms: int, resolution: str) -> tuple[int, int]:
+    step = STEPS[resolution]
+    start = _ceil(start_ms, step)
+    # Raw sample peaks include only completed minutes within the request.
+    end = end_ms // step * step if resolution == "1m" else _ceil(end_ms, step)
+    return start, max(start, end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,21 +117,63 @@ class SeriesRequest:
             raise HistoryError("Invalid point budget")
         if type(allow_partial) is not bool:
             raise HistoryError("Invalid partial-coverage policy")
+        if resolution == "1m" and (statistic != "max" or allow_partial):
+            raise HistoryError("Raw one-minute resolution requires max and no duration-coverage policy")
         if resolution in STEPS:
             step = STEPS[resolution]
-            if (_ceil(end_ms, step) - _ceil(start_ms, step)) // step > max_points:
+            start, end = _bounds(start_ms, end_ms, resolution)
+            if (end - start) // step > max_points:
                 raise HistoryError("Requested range exceeds the point budget")
         return cls(tuple(sorted(metric_ids)), start_ms, end_ms, resolution,
                    statistic, max_points, allow_partial)
 
     def bounds(self, resolution: str) -> tuple[int, int]:
         """Return the aligned, half-open range of logical bucket timestamps."""
-        step = STEPS[resolution]
-        return _ceil(self.start_ms, step), _ceil(self.end_ms, step)
+        return _bounds(self.start_ms, self.end_ms, resolution)
 
     def point_count(self, resolution: str) -> int:
         start, end = self.bounds(resolution)
         return (end - start) // STEPS[resolution]
+
+
+@dataclass(frozen=True, slots=True)
+class RawGauge:
+    """Trusted, unit-specific single-source numeric measurement identity."""
+
+    table: str
+    entity: str
+    unit: str
+    minimum: int | float | None
+    maximum: int | float | None
+
+    @classmethod
+    def from_row(cls, row: Row, primary: str, fallback: str) -> RawGauge | None:
+        table = row.get("source_table")
+        entity = row.get("primary_entity")
+        unit = row.get("unit_of_measurement")
+        if (
+            row.get("profile") != "gauge"
+            or fallback
+            or not primary.startswith("sensor.")
+            or not isinstance(entity, str)
+            or primary != "sensor." + entity
+            or not isinstance(table, str)
+            or len(table) > 120
+            or not RAW_TABLE.fullmatch(table)
+            or row.get("value_field") != "value"
+            or row.get("state_class") != "measurement"
+            or not isinstance(unit, str)
+            or unit in ("", "none")
+        ):
+            return None
+        try:
+            minimum = _numeric(row.get("min_valid"))
+            maximum = _numeric(row.get("max_valid"))
+        except HistoryError:
+            return None
+        if minimum is not None and maximum is not None and minimum > maximum:
+            return None
+        return cls(table, entity, unit, minimum, maximum)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +187,7 @@ class Metric:
     unit: str | None
     table_15m: str
     table_1h: str
+    raw: RawGauge | None
 
     @classmethod
     def from_row(cls, row: Row) -> Metric:
@@ -175,9 +229,14 @@ class Metric:
                 raise HistoryError("Unsupported rollup table in metric registry")
             tables.append(table)
         return cls(metric_id, primary, fallback, profile,
-                   None if unit in (None, "", "none") else unit, *tables)
+                   None if unit in (None, "", "none") else unit, *tables,
+                   RawGauge.from_row(row, primary, fallback))
 
     def table(self, resolution: str) -> str:
+        if resolution == "1m":
+            if self.raw is None:
+                raise HistoryError("Unsupported raw measurement source")
+            return self.raw.table
         return self.table_15m if resolution == "15m" else self.table_1h
 
     def authorize(self, can_read: ReadPermission) -> None:
@@ -185,6 +244,10 @@ class Metric:
             raise HistoryError("Insufficient entity read permission")
 
     def select_resolution(self, request: SeriesRequest) -> str:
+        if request.resolution == "1m":
+            if self.raw is None:
+                raise HistoryError("Raw sample peaks require a validated single-source measurement gauge")
+            return "1m"
         allowed = GAUGE_STATS if self.profile in GAUGE_PROFILES else COUNTER_STATS
         if request.statistic not in allowed:
             raise HistoryError("Requested statistic is unsupported for this metric profile")
@@ -207,14 +270,57 @@ def _registry_sql(metric_ids: Sequence[str]) -> tuple[str, Parameters]:
     sql = (
         "WITH ranked AS (SELECT metric_id,primary_status_entity,"
         "fallback_status_entity,profile,unit_of_measurement,enabled,"
+        "primary_entity,source_table,value_field,state_class,min_valid,max_valid,"
         "rollup_15m,rollup_1h,output_table_15m,output_table_1h,"
         "ROW_NUMBER() OVER (PARTITION BY metric_id ORDER BY time DESC) AS rn "
         "FROM ha_rollup_metric_registry WHERE metric_id IN (" + placeholders + ")) "
         "SELECT metric_id,primary_status_entity,fallback_status_entity,profile,"
         "unit_of_measurement,enabled,rollup_15m,rollup_1h,output_table_15m,"
-        "output_table_1h FROM ranked WHERE rn=1"
+        "output_table_1h,primary_entity,source_table,value_field,state_class,"
+        "min_valid,max_valid FROM ranked WHERE rn=1"
     )
     return sql, params
+
+
+def _raw_peak_sql(
+    table: str, metrics: Sequence[Metric], start_ms: int, end_ms: int
+) -> tuple[str, Parameters]:
+    """Return observed sample maxima without claiming duration coverage."""
+    params: Parameters = {
+        "start_iso": datetime.fromtimestamp(start_ms / 1000, timezone.utc).isoformat(),
+        "end_iso": datetime.fromtimestamp(end_ms / 1000, timezone.utc).isoformat(),
+    }
+    queries: list[str] = []
+    for index, metric in enumerate(metrics):
+        source = metric.raw
+        if source is None or source.table != table:
+            raise HistoryError("Invalid raw measurement source")
+        params[f"metric{index}"] = metric.metric_id
+        params[f"source{index}"] = source.entity
+        params[f"unit{index}"] = source.unit
+        filters = [
+            f"entity_id=$source{index}",
+            "domain='sensor'",
+            "state_class='measurement'",
+            f"unit_of_measurement=$unit{index}",
+            "time >= CAST($start_iso AS TIMESTAMP)",
+            "time < CAST($end_iso AS TIMESTAMP)",
+            "value IS NOT NULL",
+        ]
+        if source.minimum is not None:
+            params[f"minimum{index}"] = source.minimum
+            filters.append(f"value >= $minimum{index}")
+        if source.maximum is not None:
+            params[f"maximum{index}"] = source.maximum
+            filters.append(f"value <= $maximum{index}")
+        queries.append(
+            f"SELECT $metric{index} AS metric_id, "
+            "CAST(date_bin(INTERVAL '1 minute', time) AS BIGINT) AS bucket_start_ns, "
+            "MAX(value) AS value, COUNT(value) AS samples "
+            f"FROM {table} WHERE " + " AND ".join(filters)
+            + " GROUP BY date_bin(INTERVAL '1 minute', time)"
+        )
+    return " UNION ALL ".join(queries), params
 
 
 def _series_sql(
@@ -267,6 +373,14 @@ def _as_point(row: Row, allow_partial: bool) -> tuple[int | float | None, str, f
         or (not allow_partial and ("gap" in quality or coverage < 0.999999999))):
         value = None
     return value, quality, float(coverage)
+
+
+def _as_raw_peak(row: Row) -> tuple[int | float | None, str, float | None]:
+    samples = row.get("samples")
+    value = _numeric(row.get("value"))
+    if type(samples) is not int or samples <= 0 or value is None:
+        raise HistoryError("Invalid raw sample peak")
+    return value, "observed_peak", None
 
 
 class HistoryProvider:
@@ -375,7 +489,10 @@ class HistoryProvider:
         cursor = start
         while cursor < end:
             limit = min(cursor + window, end)
-            sql, params = _series_sql(table, request.statistic, metric_ids, cursor, limit)
+            if resolution == "1m":
+                sql, params = _raw_peak_sql(table, metrics, cursor, limit)
+            else:
+                sql, params = _series_sql(table, request.statistic, metric_ids, cursor, limit)
             for row in await self._rows(sql, params):
                 key = row.get("metric_id")
                 if not isinstance(key, str) or key not in data:
@@ -385,7 +502,10 @@ class HistoryProvider:
                     raise HistoryError("Unexpected logical bucket in historical result")
                 if stamp in data[key]:
                     raise HistoryError("Unexpected duplicate logical bucket")
-                data[key][stamp] = _as_point(row, request.allow_partial)
+                data[key][stamp] = (
+                    _as_raw_peak(row) if resolution == "1m"
+                    else _as_point(row, request.allow_partial)
+                )
             cursor = limit
         result: dict[str, PointSeries] = {}
         for metric in metrics:

@@ -27,7 +27,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Create a shared query/cache owner for the single configured instance."""
-    async def query(sql: str, params: dict[str, str | int]) -> list[dict]:
+    async def query(sql: str, params: dict[str, str | int | float]) -> list[dict]:
         if not hass.services.has_service("script", QUERY_SCRIPT):
             raise HistoryError("The InfluxDB historical reader service is unavailable")
         response = await hass.services.async_call(

@@ -21,7 +21,7 @@ _LOGGER = logging.getLogger(__name__)
         vol.Required("metric_ids"): [str],
         vol.Required("start_ms"): int,
         vol.Required("end_ms"): int,
-        vol.Optional("resolution", default="auto"): vol.In(("auto", "15m", "1h")),
+        vol.Optional("resolution", default="auto"): vol.In(("auto", "1m", "15m", "1h")),
         vol.Optional("statistic", default="mean"): str,
         vol.Optional("max_points", default=500): int,
         vol.Optional("allow_partial", default=False): bool,

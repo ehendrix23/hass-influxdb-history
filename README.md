@@ -23,12 +23,18 @@ The authenticated WebSocket command `influxdb_history/query` takes:
 |---|---|
 | metric_ids | 1–12 distinct registered metric IDs |
 | start_ms / end_ms | UTC epoch milliseconds, half-open range |
-| resolution | auto, 15m, or 1h |
+| resolution | auto, 1m, 15m, or 1h |
 | statistic | mean, min, max, last for gauges; change, start_value, end_value for counters |
 | max_points | Per-series budget, default 500, maximum 3000 |
 | allow_partial | Optional; defaults to false. Permit observed partial gauge values, retaining coverage metadata |
 
 The response contains a series per metric with points, resolution, statistic, unit, coverage, and quality. Missing buckets are null. Metric definitions and entity read permissions are rechecked before serving cached data. Queries select the latest revision before quality filtering, batch compatible series and stay within the existing 500-row transport cap. SQL is constructed server-side; the browser cannot provide SQL through this API.
+
+### One-minute observed peaks (0.2.0)
+
+For high-frequency measurements such as network throughput, explicitly request `resolution: "1m"`, `statistic: "max"`, `max_points: 1500` for a 24-hour chart. This reads the actual raw measurements in InfluxDB, not a 15-minute or hourly rollup. It returns the maximum valid recorded sample per completed UTC minute wholly inside the requested range; raw samples themselves remain intact in InfluxDB. Empty minutes are null and zeros are valid observations. It does not estimate duration coverage or fill missing samples: quality is `observed_peak` and coverage is null. The chart should label these values as observed peaks, not instantaneous values or averages.
+
+The source must be a registered single-source sensor measurement gauge with a matching raw entity identity, explicit unit, validated sensor table and numeric value field. Queries bind entity IDs, units, time ranges and configured physical bounds. The 500-row query cap and entity read checks remain in effect. This mode deliberately does not accept `allow_partial: true`, because it is not a duration-weighted rollup. The existing `auto` resolution selection and revision-aware 15-minute/hourly behavior are unchanged.
 
 ## Plotly adapter example
 
@@ -43,7 +49,7 @@ entities:
     filters:
       - fn: |
           async (context) => {
-            const { plotlySeries } = await import("/influxdb_history/plotly.mjs?v=0.1.0");
+            const { plotlySeries } = await import("/influxdb_history/plotly.mjs?v=0.2.0");
             return plotlySeries(context, "example_gauge", {
               resolution: "1h", statistic: "max", allowPartial: true
             });
@@ -55,16 +61,16 @@ entities:
 
 Replace the example metric ID with a registered gauge. Multiple traces can share an identical `metricIds` array to batch requests. The adapter returns Plotly X/Y values and partial-coverage hover information.
 
-## Initial release limitations
+## Limitations
 
-Raw state/event queries, daily/monthly/calendar rollups and tariff-specific calculations are not implemented. The backend and adapter have focused tests; production dashboard rendering must be verified in the target HA installation.
+Exact raw state/event timelines, daily/monthly/calendar rollups and tariff-specific calculations are not implemented. The one-minute mode is a peak-preserving numeric aggregation, not an exact raw timeline. The backend and adapter have focused tests; production dashboard rendering must be verified in the target HA installation.
 
 ## Tests
 
 From the repository root:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_provider.py'
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
 node tests/test_plotly.mjs
 PYTHONDONTWRITEBYTECODE=1 /path/to/HA/venv/bin/python tests/runtime_check.py
 ```

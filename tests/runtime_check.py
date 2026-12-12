@@ -48,6 +48,19 @@ async def run(config_dir: Path) -> None:
         params = call.data["params"]
         assert call.data["max_rows"] == 500
         if "FROM ha_rollup_metric_registry" in call.data["q"]:
+            if params["metric0"] == "wan":
+                rows = [{
+                    "metric_id": "wan", "primary_status_entity": "sensor.wan",
+                    "primary_entity": "wan", "fallback_status_entity": "",
+                    "profile": "gauge", "source_table": "sensor__data_rate",
+                    "value_field": "value", "state_class": "measurement",
+                    "unit_of_measurement": "Mbit/s", "enabled": True,
+                    "rollup_15m": True, "rollup_1h": True,
+                    "output_table_15m": "ha_gauge_15m_1y_revision",
+                    "output_table_1h": "ha_gauge_1h_2y_revision", "min_valid": 0,
+                }]
+                return {"ok": True, "status": 200, "rows": rows,
+                        "row_count": len(rows), "max_rows": 500, "truncated": False}
             rows = [{
                 "metric_id": "office", "primary_status_entity": "sensor.office",
                 "fallback_status_entity": "", "profile": "gauge",
@@ -56,6 +69,15 @@ async def run(config_dir: Path) -> None:
                 "output_table_15m": "ha_gauge_15m_1y_revision",
                 "output_table_1h": "ha_gauge_1h_2y_revision",
             }]
+        elif "FROM sensor__data_rate" in call.data["q"]:
+            assert params["source0"] == "wan" and params["unit0"] == "Mbit/s"
+            assert params["minimum0"] == 0
+            rows = [
+                {"metric_id": "wan", "bucket_start_ns": START * 1_000_000,
+                 "value": 321.5, "samples": 32},
+                {"metric_id": "wan", "bucket_start_ns": (START + 120_000) * 1_000_000,
+                 "value": 0, "samples": 1},
+            ]
         else:
             assert params["start_ms"] == START
             assert params["end_ms"] == START + 2 * HOUR
@@ -110,6 +132,18 @@ async def run(config_dir: Path) -> None:
                 denied = await ws.receive_json()
                 assert not denied["success"] and denied["error"]["code"] == "invalid_format", denied
                 assert len(calls) == 3, calls
+                await ws.send_json({
+                    **request, "id": 4, "metric_ids": ["wan"],
+                    "end_ms": START + 180_000, "resolution": "1m",
+                    "allow_partial": False,
+                })
+                raw_reply = await ws.receive_json()
+                assert raw_reply["success"], raw_reply
+                raw = raw_reply["result"]["series"]["wan"]
+                assert raw["points"] == [[START, 321.5], [START + 60_000, None], [START + 120_000, 0]], raw
+                assert raw["coverage"] == [None, None, None], raw
+                assert raw["quality"] == ["observed_peak", "missing", "observed_peak"], raw
+                assert len(calls) == 5, calls
         print("Real HA config flow, entry setup, served JavaScript, authenticated WebSocket, result and cache: PASS")
     finally:
         await hass.async_stop(force=True)

@@ -28,3 +28,18 @@ await assert.rejects(plotlySeries({hass, vars: {}, get}, "missing", opts), /metr
 await assert.rejects(plotlySeries({hass, vars: {}, get: () => undefined}, "office", opts), /range/);
 await assert.rejects(plotlySeries({hass: {callWS: async () => ({series: {office: {points: [[start, 31]], quality: [], coverage: []}}})}, vars: {}, get}, "office", opts), /coverage/);
 console.log("Plotly adapter contract passed");
+const peakHass = {callWS: async (message) => {
+  assert.equal(message.resolution, "1m");
+  assert.equal(message.statistic, "max");
+  assert.equal(message.max_points, 1500);
+  assert.equal(message.allow_partial, undefined);
+  return {series: {wan: {points: [[start, 321.5], [start+60000, null], [start+120000, 0]],
+    resolution: "1m", quality: ["observed_peak", "missing", "observed_peak"],
+    coverage: [null, null, null], unit: "Mbit/s"}}};
+}};
+const peak = await plotlySeries({hass: peakHass, vars: {}, get}, "wan",
+  {resolution:"1m", statistic:"max", maxPoints:1500});
+assert.deepEqual(peak.ys, [321.5, null, 0]);
+assert.deepEqual(peak.meta.influxdb_history_hover, ["", "", ""]);
+assert.equal(peak.meta.unit_of_measurement, "Mbit/s");
+console.log("One-minute observed peak adapter contract passed");
