@@ -1,0 +1,103 @@
+query:
+  name: Query historical data
+  description: Retrieve registered historical metric series or calendar totals. Requires an authenticated user context.
+  fields:
+    metric_ids:
+      name: Metric IDs
+      description: Registered metric IDs, all using the same statistic.
+      required: true
+      selector:
+        text:
+          multiple: true
+    start_ms:
+      name: Start
+      description: Inclusive UTC epoch milliseconds.
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 9223372036854
+          mode: box
+    end_ms:
+      name: End
+      description: Exclusive UTC epoch milliseconds.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 9223372036854
+          mode: box
+    resolution:
+      name: Resolution
+      default: auto
+      selector:
+        select:
+          options:
+            - auto
+            - 1s
+            - 5s
+            - 10s
+            - 30s
+            - 1m
+            - 5m
+            - 15m
+            - 1h
+            - day
+            - week
+            - month
+            - quarter
+            - year
+            - range
+            - events
+    statistic:
+      name: Statistic
+      default: mean
+      selector:
+        select:
+          options:
+            - mean
+            - min
+            - max
+            - last
+            - change
+            - start_value
+            - end_value
+            - state
+            - active_seconds
+            - inactive_seconds
+            - transition_count
+    source:
+      name: Source
+      default: auto
+      selector:
+        select:
+          options:
+            - auto
+            - rollup
+            - samples
+    fill:
+      name: Missing sample policy
+      default: none
+      selector:
+        select:
+          options:
+            - none
+            - hold
+    time_zone:
+      name: Calendar time zone
+      default: UTC
+      selector:
+        text:
+    allow_partial:
+      name: Permit partial gauge coverage
+      default: false
+      selector:
+        boolean:
+    max_points:
+      name: Maximum points per metric
+      default: 500
+      selector:
+        number:
+          min: 1
+          max: 3000
+          mode: box

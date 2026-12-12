@@ -16,12 +16,14 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register the WebSocket API and a static, credential-free JS adapter."""
     from homeassistant.components.http import StaticPathConfig
 
+    from .services import register_services
     from .websocket import register_commands
 
     await hass.http.async_register_static_paths(
         [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "www"), False)]
     )
     register_commands(hass)
+    register_services(hass)
     return True
 
 

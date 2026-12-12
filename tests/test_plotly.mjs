@@ -43,3 +43,26 @@ assert.deepEqual(peak.ys, [321.5, null, 0]);
 assert.deepEqual(peak.meta.influxdb_history_hover, ["", "", ""]);
 assert.equal(peak.meta.unit_of_measurement, "Mbit/s");
 console.log("One-minute observed peak adapter contract passed");
+const range = {get: name => name === "visible_range" ? [start,end] : undefined, vars:{}};
+const calendar = await plotlySeries({...range,hass:{
+  config:{time_zone:"America/Denver"},
+  callWS:async m=>{
+    assert.equal(m.resolution,"month");
+    assert.equal(m.time_zone,"America/Denver");
+    assert.equal(m.statistic,"change");
+    return {series:{energy:{points:[[start,12.5]],resolution:"month",quality:["aggregate_complete"],coverage:[1],unit:"kWh"}}};
+  }
+}},"energy",{resolution:"month",statistic:"change"});
+assert.deepEqual(calendar.ys,[12.5]);
+const hold = await plotlySeries({...range,vars:{},hass:{callWS:async m=>{
+  assert.equal(m.source,"samples");assert.equal(m.fill,"hold");
+  return {series:{power:{points:[[start,3],[start+60000,3]],resolution:"1m",quality:["observed_peak","held_state"],coverage:[null,null],unit:"kW"}}};
+}}},"power",{resolution:"1m",statistic:"max",source:"samples",fill:"hold"});
+assert.deepEqual(hold.meta.influxdb_history_hover,[""," (held value)"]);
+const states = await plotlySeries({...range,vars:{},hass:{callWS:async m=>{
+  assert.equal(m.resolution,"events");assert.equal(m.statistic,"state");
+  return {series:{mode:{points:[[start,"idle"],[start+1000,"heat"],[start+2000,null]],resolution:"events",
+    quality:["state_snapshot","state_transition","unavailable"],coverage:[null,null,null]}}};
+}}},"mode",{resolution:"events",statistic:"state"});
+assert.deepEqual(states.ys,["idle","heat",null]);
+console.log("Calendar, held-state and categorical adapter contracts passed");

@@ -1,7 +1,7 @@
 {
   "domain": "influxdb_history",
   "name": "InfluxDB Historical Data",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "documentation": "https://github.com/ehendrix23/hass-influxdb-history",
   "issue_tracker": "https://github.com/ehendrix23/hass-influxdb-history/issues",
   "dependencies": ["http", "websocket_api"],

@@ -9,8 +9,9 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
+from .api import QUERY_FIELDS, query_request
 from .const import DOMAIN
-from .provider import HistoryError, HistoryProvider, SeriesRequest
+from .provider import HistoryError, HistoryProvider
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -18,13 +19,7 @@ _LOGGER = logging.getLogger(__name__)
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/query",
-        vol.Required("metric_ids"): [str],
-        vol.Required("start_ms"): int,
-        vol.Required("end_ms"): int,
-        vol.Optional("resolution", default="auto"): vol.In(("auto", "1m", "15m", "1h")),
-        vol.Optional("statistic", default="mean"): str,
-        vol.Optional("max_points", default=500): int,
-        vol.Optional("allow_partial", default=False): bool,
+        **QUERY_FIELDS,
     }
 )
 @websocket_api.async_response
@@ -37,12 +32,7 @@ async def websocket_query(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, "InfluxDB History is not configured")
         return
     try:
-        request = SeriesRequest.create(
-            msg["metric_ids"], msg["start_ms"], msg["end_ms"],
-            resolution=msg["resolution"], statistic=msg["statistic"],
-            max_points=msg["max_points"],
-            allow_partial=msg["allow_partial"],
-        )
+        request = query_request(msg)
         data = await provider.get(
             request,
             lambda entity: connection.user.permissions.check_entity(entity, POLICY_READ),

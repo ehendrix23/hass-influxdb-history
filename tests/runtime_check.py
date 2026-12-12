@@ -17,6 +17,7 @@ import aiohttp
 from homeassistant import bootstrap, loader
 from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.core import HomeAssistant, SupportsResponse
+from homeassistant.exceptions import Unauthorized
 
 DOMAIN = "influxdb_history"
 START = 1_797_030_000_000 // 3_600_000 * 3_600_000
@@ -48,6 +49,16 @@ async def run(config_dir: Path) -> None:
         params = call.data["params"]
         assert call.data["max_rows"] == 500
         if "FROM ha_rollup_metric_registry" in call.data["q"]:
+            if params["metric0"] == "mode":
+                rows = [{
+                    "metric_id":"mode","primary_status_entity":"sensor.mode",
+                    "primary_entity":"mode","fallback_status_entity":"",
+                    "profile":"event","enabled":True,"unit_of_measurement":"none",
+                    "event_table":"ha_event_2y","rollup_15m":False,"rollup_1h":False,
+                    "output_table_15m":"","output_table_1h":"",
+                }]
+                return {"ok": True, "status": 200, "rows": rows,
+                        "row_count": len(rows), "max_rows": 500, "truncated": False}
             if params["metric0"] == "wan":
                 rows = [{
                     "metric_id": "wan", "primary_status_entity": "sensor.wan",
@@ -69,6 +80,24 @@ async def run(config_dir: Path) -> None:
                 "output_table_15m": "ha_gauge_15m_1y_revision",
                 "output_table_1h": "ha_gauge_1h_2y_revision",
             }]
+        elif "seed_rank" in call.data["q"]:
+            rows = [
+                {"metric_id":"mode","event_time_ns":(START-1000)*1_000_000,
+                 "event_kind":"availability","value_text":"available","value_num":None},
+                {"metric_id":"mode","event_time_ns":(START-1000)*1_000_000,
+                 "event_kind":"state","value_text":"idle","value_num":None},
+            ]
+        elif "FROM ha_event_2y" in call.data["q"]:
+            rows = [
+                {"metric_id":"mode","event_time_ns":(START+1000)*1_000_000,
+                 "event_kind":"state","value_text":"heat","value_num":None},
+                {"metric_id":"mode","event_time_ns":(START+2000)*1_000_000,
+                 "event_kind":"availability","value_text":"unavailable","value_num":None},
+            ]
+        elif "period_ms" in call.data["q"]:
+            assert params["start0"] == START and params["end0"] == START + 2*HOUR
+            rows = [{"metric_id":"office","period_ms":START,"value":31,
+                     "coverage_seconds":3600,"buckets":1,"valid_buckets":1}]
         elif "FROM sensor__data_rate" in call.data["q"]:
             assert params["source0"] == "wan" and params["unit0"] == "Mbit/s"
             assert params["minimum0"] == 0
@@ -144,6 +173,35 @@ async def run(config_dir: Path) -> None:
                 assert raw["coverage"] == [None, None, None], raw
                 assert raw["quality"] == ["observed_peak", "missing", "observed_peak"], raw
                 assert len(calls) == 5, calls
+                aggregate = {
+                    "metric_ids":["office"],"start_ms":START,"end_ms":START+2*HOUR,
+                    "resolution":"range","statistic":"max","allow_partial":True,
+                    "time_zone":"America/Denver",
+                }
+                await ws.send_json({"id":5,"type":"call_service","domain":DOMAIN,
+                    "service":"query","service_data":aggregate,"return_response":True})
+                service_reply=await ws.receive_json()
+                assert service_reply["success"],service_reply
+                returned=service_reply["result"]["response"]["series"]["office"]
+                assert returned["points"]==[[START,31]] and returned["coverage"]==[0.5],returned
+                assert returned["period_ends_ms"]==[START+2*HOUR],returned
+                await ws.send_json({"id":6,"type":DOMAIN+"/query",**aggregate})
+                calendar_reply=await ws.receive_json()
+                assert calendar_reply["success"] and calendar_reply["result"]["series"]["office"]==returned,calendar_reply
+                await ws.send_json({"id":7,"type":DOMAIN+"/query","metric_ids":["mode"],
+                    "start_ms":START,"end_ms":START+2*HOUR,"resolution":"events","statistic":"state"})
+                event_reply=await ws.receive_json()
+                assert event_reply["success"],event_reply
+                assert event_reply["result"]["series"]["mode"]["points"]==[
+                    [START,"idle"],[START+1000,"heat"],[START+2000,None]],event_reply
+                count=len(calls)
+                try:
+                    await hass.services.async_call(DOMAIN,"query",aggregate,blocking=True,return_response=True)
+                except Unauthorized:
+                    pass
+                else:
+                    raise AssertionError("A service call without an authenticated HA user was allowed")
+                assert len(calls)==count
         print("Real HA config flow, entry setup, served JavaScript, authenticated WebSocket, result and cache: PASS")
     finally:
         await hass.async_stop(force=True)
