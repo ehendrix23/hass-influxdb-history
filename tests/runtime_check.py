@@ -1,0 +1,120 @@
+"""Exercise the actual HA component/WS boundary in a disposable HA instance.
+
+Run with the Python interpreter of a compatible installed Home Assistant.
+The test uses a real config entry, HTTP and authenticated WebSocket server.
+Only the existing InfluxDB script service is replaced with an external-boundary
+test response. It never touches the running HA instances.
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import shutil
+import socket
+from tempfile import TemporaryDirectory
+
+import aiohttp
+from homeassistant import bootstrap, loader
+from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.core import HomeAssistant, SupportsResponse
+
+DOMAIN = "influxdb_history"
+START = 1_797_030_000_000 // 3_600_000 * 3_600_000
+HOUR = 3_600_000
+ROOT = Path(__file__).resolve().parents[1]
+
+
+async def run(config_dir: Path) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    shutil.copytree(
+        ROOT / "custom_components" / DOMAIN,
+        config_dir / "custom_components" / DOMAIN,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    hass = HomeAssistant(str(config_dir))
+    loader.async_setup(hass)
+    hass.config.skip_pip = True
+    config = {
+        "homeassistant": {"name": "Isolated InfluxDB History Test", "time_zone": "UTC"},
+        "http": {"server_host": "127.0.0.1", "server_port": port},
+        "websocket_api": {},
+    }
+    calls = []
+
+    async def history_query(call):
+        calls.append(dict(call.data))
+        params = call.data["params"]
+        assert call.data["max_rows"] == 500
+        if "FROM ha_rollup_metric_registry" in call.data["q"]:
+            rows = [{
+                "metric_id": "office", "primary_status_entity": "sensor.office",
+                "fallback_status_entity": "", "profile": "gauge",
+                "unit_of_measurement": "none", "enabled": True,
+                "rollup_15m": True, "rollup_1h": True,
+                "output_table_15m": "ha_gauge_15m_1y_revision",
+                "output_table_1h": "ha_gauge_1h_2y_revision",
+            }]
+        else:
+            assert params["start_ms"] == START
+            assert params["end_ms"] == START + 2 * HOUR
+            rows = [{
+                "metric_id": "office", "bucket_start_ns": START * 1_000_000,
+                "value": 31.0, "quality": "partial_gap", "coverage_ratio": 0.996,
+            }]
+        return {"ok": True, "status": 200, "rows": rows,
+                "row_count": len(rows), "max_rows": 500, "truncated": False}
+
+    try:
+        assert await bootstrap.async_from_config_dict(config, hass) is hass
+        hass.services.async_register(
+            "script", "influxdb_query_history", history_query,
+            supports_response=SupportsResponse.ONLY,
+        )
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        assert flow["type"] == "form", flow
+        entry = await hass.config_entries.flow.async_configure(flow["flow_id"], {})
+        assert entry["type"] == "create_entry", entry
+        await hass.async_start()
+        await hass.async_block_till_done()
+        user = await hass.auth.async_create_user("History Test Admin", group_ids=[GROUP_ID_ADMIN])
+        base = f"http://127.0.0.1:{port}"
+        refresh = await hass.auth.async_create_refresh_token(user, client_id=base + "/")
+        token = hass.auth.async_create_access_token(refresh)
+        async with aiohttp.ClientSession() as client:
+            async with client.get(base + "/influxdb_history/plotly.mjs") as static:
+                assert static.status == 200, static.status
+                assert "javascript" in static.headers.get("Content-Type", ""), static.headers
+                assert await static.text() == (ROOT / "custom_components" / DOMAIN / "www" / "plotly.mjs").read_text()
+            async with client.ws_connect(base + "/api/websocket") as ws:
+                assert (await ws.receive_json())["type"] == "auth_required"
+                await ws.send_json({"type": "auth", "access_token": token})
+                assert (await ws.receive_json())["type"] == "auth_ok"
+                request = {"id": 1, "type": DOMAIN + "/query", "metric_ids": ["office"],
+                           "start_ms": START, "end_ms": START + 2 * HOUR,
+                           "resolution": "1h", "statistic": "max", "allow_partial": True}
+                await ws.send_json(request)
+                reply = await ws.receive_json()
+                assert reply["success"], reply
+                series = reply["result"]["series"]["office"]
+                assert series["points"] == [[START, 31.0], [START + HOUR, None]], series
+                assert series["quality"] == ["partial_gap", "missing"], series
+                assert series["coverage"] == [0.996, None], series
+                assert len(calls) == 2, calls
+                await ws.send_json({**request, "id": 2})
+                second = await ws.receive_json()
+                assert second["success"] and second["result"] == reply["result"], second
+                assert len(calls) == 3, calls
+                await ws.send_json({**request, "id": 3, "metric_ids": ["bad;sql"]})
+                denied = await ws.receive_json()
+                assert not denied["success"] and denied["error"]["code"] == "invalid_format", denied
+                assert len(calls) == 3, calls
+        print("Real HA config flow, entry setup, served JavaScript, authenticated WebSocket, result and cache: PASS")
+    finally:
+        await hass.async_stop(force=True)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="influxdb-history-runtime-") as config:
+        asyncio.run(run(Path(config)))

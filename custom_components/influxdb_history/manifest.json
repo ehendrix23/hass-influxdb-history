@@ -1,0 +1,14 @@
+{
+  "domain": "influxdb_history",
+  "name": "InfluxDB Historical Data",
+  "version": "0.1.0",
+  "documentation": "https://github.com/ehendrix23/hass-influxdb-history",
+  "issue_tracker": "https://github.com/ehendrix23/hass-influxdb-history/issues",
+  "dependencies": ["http", "websocket_api"],
+  "after_dependencies": ["script", "rest_command"],
+  "config_flow": true,
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "codeowners": ["@ehendrix23"],
+  "requirements": []
+}

@@ -1,0 +1,6 @@
+{
+  "name": "InfluxDB Historical Data",
+  "homeassistant": "2026.11.3",
+  "hide_default_branch": true,
+  "render_readme": true
+}

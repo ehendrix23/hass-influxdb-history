@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "InfluxDB Historical Data",
+        "description": "Use the existing Home Assistant InfluxDB historical reader. No database credentials are stored by this integration."
+      }
+    },
+    "abort": {
+      "already_configured": "InfluxDB Historical Data is already configured."
+    }
+  }
+}
